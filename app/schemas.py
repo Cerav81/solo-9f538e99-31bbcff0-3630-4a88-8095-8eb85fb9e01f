@@ -12,10 +12,38 @@ class UpstreamConfig(BaseModel):
     offline: bool = Field(False, description="失联开关：true 时该上游不响应任何探测")
 
 
+class InflightLimitRequest(BaseModel):
+    limit: int = Field(..., ge=1, le=64,
+                       description="该上游同时在途（已受理、尚未回包/丢弃）的请求上限，1～64")
+
+
+class InflightLimitRequest(BaseModel):
+    limit: int = Field(..., ge=1, le=64,
+                       description="该上游同时在途（已受理、尚未回包/丢弃）的请求上限，1～64")
+
+
+class UpstreamInflight(BaseModel):
+    upstream_id: str
+    inflight_limit: int = Field(..., description="当前在途上限")
+    inflight: int = Field(..., description="当前在途数：已受理、尚未实际回包或丢弃")
+    inflight_peak: int = Field(0, description="观测到的在途峰值")
+    right_dropped: int = Field(..., description="满额丢包数：在途已满而丢弃的新包")
+    received: int = Field(..., description="收到的包数（含后续被丢的）")
+    answered: int = Field(..., description="实际回包数")
+    dropped: int = Field(..., description="因失联/概率丢包/非法报文/发送失败丢弃的包数")
+
+
 class UpstreamConfigOut(UpstreamConfig):
     upstream_id: str = Field(..., description="上游标识 ntp1/ntp2/ntp3")
     host: str
     port: int
+    inflight_limit: int = Field(16, description="在途上限（1～64）")
+    inflight: int = Field(0, description="当前在途数")
+    inflight_peak: int = Field(0, description="观测到的在途峰值")
+    right_dropped: int = Field(0, description="满额丢包数")
+    received: int = 0
+    answered: int = 0
+    dropped: int = 0
 
 
 class RoundRequest(BaseModel):

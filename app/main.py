@@ -19,7 +19,8 @@ from .registry import (DEFAULT_UPSTREAM_IDS, UpstreamRegistry,
                        build_remote_registry, control_base_url)
 from .relay_udp import RelayUdpServer
 from .schemas import (ProbeSample, RelayState, RelayUdpAnswer, RoundRequest,
-                      RoundResult, UpstreamConfig, UpstreamConfigOut)
+                      RoundResult, InflightLimitRequest, UpstreamConfig,
+                      UpstreamConfigOut, UpstreamInflight)
 from .upstream import SimulatedUpstream, UpstreamRuntimeConfig
 
 # 模拟上游默认监听端口（嵌入式）
@@ -58,7 +59,8 @@ def _round_out(outcome) -> RoundResult:
 
 def create_app(*, embedded: bool = True,
                relay_host: str = "127.0.0.1", relay_port: int = DEFAULT_RELAY_PORT,
-               relay_bias_ms: float = DEFAULT_BIAS_MS) -> FastAPI:
+               relay_bias_ms: float = DEFAULT_BIAS_MS,
+               default_inflight_limit: int = 16) -> FastAPI:
     app = FastAPI(
         title="机房 NTP 中继校时演练",
         version="1.0",
@@ -80,7 +82,8 @@ def create_app(*, embedded: bool = True,
             port = DEFAULT_UPSTREAM_PORTS[uid]
             upstream = SimulatedUpstream(
                 uid, "127.0.0.1", port,
-                UpstreamClock(app.state.reference), UpstreamRuntimeConfig())
+                UpstreamClock(app.state.reference), UpstreamRuntimeConfig(),
+                inflight_limit=default_inflight_limit)
             upstream.start()
             app.state.upstreams[uid] = upstream
             registry.add(UpstreamEntry(uid, "127.0.0.1", port))
@@ -167,6 +170,43 @@ def create_app(*, embedded: bool = True,
         except httpx.HTTPError as exc:
             raise HTTPException(502, f"上游 {upstream_id} 控制面不可达: {exc}")
 
+    # ---------- 上游在途名额 ----------
+    @app.get("/upstreams/inflight", response_model=list[UpstreamInflight],
+             tags=["上游配置"],
+             summary="查看每台上游的在途上限、当前在途数与满额丢包数")
+    def list_inflight() -> list[UpstreamInflight]:
+        result = []
+        for uid in registry.ids():
+            if embedded:
+                result.append(UpstreamInflight(**app.state.upstreams[uid].snapshot()))
+            else:
+                base = control_base_url(uid)
+                try:
+                    resp = httpx.get(f"{base}/inflight", timeout=3.0)
+                    resp.raise_for_status()
+                    result.append(UpstreamInflight(**resp.json()))
+                except httpx.HTTPError as exc:
+                    raise HTTPException(502, f"上游 {uid} 控制面不可达: {exc}")
+        return result
+
+    @app.put("/upstreams/{upstream_id}/inflight", response_model=UpstreamInflight,
+             tags=["上游配置"],
+             summary="设置某台上游的在途上限（1～64）；已受理的包照常走完")
+    def set_inflight(upstream_id: str, req: InflightLimitRequest) -> UpstreamInflight:
+        if upstream_id not in registry.ids():
+            raise HTTPException(404, f"未知上游 {upstream_id}，可选 {registry.ids()}")
+        if embedded:
+            upstream: SimulatedUpstream = app.state.upstreams[upstream_id]
+            upstream.set_inflight_limit(req.limit)
+            return UpstreamInflight(**upstream.snapshot())
+        base = control_base_url(upstream_id)
+        try:
+            resp = httpx.put(f"{base}/inflight", json={"limit": req.limit}, timeout=3.0)
+            resp.raise_for_status()
+            return UpstreamInflight(**resp.json())
+        except httpx.HTTPError as exc:
+            raise HTTPException(502, f"上游 {upstream_id} 控制面不可达: {exc}")
+
     # ---------- 校时 ----------
     @app.post("/sync/round", response_model=RoundResult, tags=["校时"],
               summary="发起一轮真实 UDP 校时（同步等待整轮结束）")
@@ -236,5 +276,14 @@ def create_upstream_control_app(upstream: SimulatedUpstream) -> FastAPI:
     def put_config(cfg: UpstreamConfig) -> UpstreamConfigOut:
         upstream.update_config(**cfg.model_dump())
         return UpstreamConfigOut(**upstream.snapshot())
+
+    @app.get("/inflight", response_model=UpstreamInflight, tags=["配置"])
+    def get_inflight() -> UpstreamInflight:
+        return UpstreamInflight(**upstream.snapshot())
+
+    @app.put("/inflight", response_model=UpstreamInflight, tags=["配置"])
+    def put_inflight(req: InflightLimitRequest) -> UpstreamInflight:
+        upstream.set_inflight_limit(req.limit)
+        return UpstreamInflight(**upstream.snapshot())
 
     return app

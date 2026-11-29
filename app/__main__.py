@@ -25,7 +25,8 @@ def main() -> None:
         reference = ReferenceClock()
         upstream = SimulatedUpstream(
             uid, "0.0.0.0", udp_port, UpstreamClock(reference),
-            UpstreamRuntimeConfig())
+            UpstreamRuntimeConfig(),
+            inflight_limit=int(os.environ.get("INFLIGHT_LIMIT", "16")))
         app = create_upstream_control_app(upstream)
         uvicorn.run(app, host="0.0.0.0", port=control_port)
         return
@@ -33,12 +34,13 @@ def main() -> None:
     embedded = mode != "relay"
     relay_port = int(os.environ.get("RELAY_UDP_PORT", str(DEFAULT_RELAY_PORT)))
     bias_ms = float(os.environ.get("RELAY_BIAS_MS", str(DEFAULT_BIAS_MS)))
+    default_inflight = int(os.environ.get("INFLIGHT_LIMIT", "16"))
     host = os.environ.get("CONTROL_BIND", "0.0.0.0")
     port = int(os.environ.get("CONTROL_PORT", "8000"))
     app = create_app(
         embedded=embedded,
         relay_host="0.0.0.0", relay_port=relay_port,
-        relay_bias_ms=bias_ms)
+        relay_bias_ms=bias_ms, default_inflight_limit=default_inflight)
     uvicorn.run(app, host=host, port=port)
 
 

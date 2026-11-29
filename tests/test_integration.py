@@ -204,3 +204,52 @@ def test_slow_reply_beyond_window_is_excluded(client: TestClient) -> None:
     assert result["status"] == "failed"
     assert result["replies_used"] == 0
     assert result["probes_sent"] == 2
+
+
+def test_inflight_endpoints_and_defaults(client: TestClient) -> None:
+    """/docs 上可查/可改每台上游的在途上限，并看到在途数与满额丢包数。"""
+    rows = client.get("/upstreams/inflight").json()
+    assert [r["upstream_id"] for r in rows] == ["ntp1", "ntp2", "ntp3"]
+    assert all(r["inflight_limit"] == 16 and r["inflight"] == 0 for r in rows)
+
+    r = client.put("/upstreams/ntp2/inflight", json={"limit": 1})
+    assert r.status_code == 200 and r.json()["inflight_limit"] == 1
+    assert client.get("/upstreams/inflight").json()[1]["inflight_limit"] == 1
+
+    # 范围校验 1～64
+    assert client.put("/upstreams/ntp2/inflight", json={"limit": 0}).status_code == 422
+    assert client.put("/upstreams/ntp2/inflight", json={"limit": 65}).status_code == 422
+    assert client.put("/upstreams/nope/inflight", json={"limit": 2}).status_code == 404
+
+    # 清空后正常校时仍可锁定，满额丢包数为 0
+    snap = client.get("/upstreams/inflight").json()[1]
+    assert snap["right_dropped"] == 0
+
+
+def test_queue_time_is_counted_in_upstream_stay(client: TestClient) -> None:
+    """t2 记去程结束、t3 记处理完成：处理耗时计入 t3−t2（即中继看到的上游停留）。"""
+    client.put("/upstreams/ntp1/config", json={
+        "forward_delay_ms": 0.0, "server_processing_ms": 120.0,
+        "return_delay_ms": 0.0, "loss_pct": 0.0, "offline": False})
+    result = _round(client, upstream_ids=["ntp1"], max_probes=1,
+                    round_timeout_s=3.0, tolerance_ms=5.0)
+    sample = result["samples"][0]
+    # 处理完成时刻才打 t3：t3−t2 至少含 120ms 处理耗时
+    assert (sample["t3"] - sample["t2"]) * 1000.0 >= 110.0
+    # 中继确实等到了处理完成：整轮耗时 ≥ 处理耗时
+    assert result["elapsed_ms"] >= 110.0
+
+    # 去程 60ms 且该 60ms 发生在“到达上游之前”——t2 记在去程结束，
+    # 于是单包出现 30ms 的方向性偏差，区间半宽约 30ms，5ms 容差下不能锁定
+    client.put("/upstreams/ntp1/config", json={
+        "forward_delay_ms": 60.0, "server_processing_ms": 0.0,
+        "return_delay_ms": 0.0, "loss_pct": 0.0, "offline": False})
+    asym = _round(client, upstream_ids=["ntp1"], max_probes=1,
+                  round_timeout_s=3.0, tolerance_ms=5.0)
+    assert asym["status"] == "failed"
+    s = asym["samples"][0]
+    # t2 用参考钟、t1 用中继原始钟（本演练固定偏差 1250ms），扣除偏差后
+    # t2−t1 ≈ 去程 60ms，说明 t2 记在去程结束时刻
+    assert 0.05 <= (s["t2"] - s["t1"]) + 1.25 <= 0.09
+    assert (s["interval_high_ms"] - s["interval_low_ms"]) / 2.0 >= 20.0
+    assert s["estimate_ms"] == pytest.approx(-1250.0 + 30.0, abs=15.0)
